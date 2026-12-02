@@ -1,0 +1,37 @@
+{
+    "name": "libecrs",
+    "description": "A -betterC D entity-component-relation-system library",
+    "targetType": "sourceLibrary",
+    "sourcePaths": ["source"],
+    "importPaths": ["source"],
+    "dflags-ldc": ["-betterC", "-checkaction=C"],
+    "dflags-dmd": ["-betterC", "-checkaction=C"],
+    "dependencies": {
+        "bc-threads": {
+            "repository": "git+https://github.com/doir-lang/bc-threads.git",
+            "version": "f65257e398e770d08f02268e18ef3654cef5bc88"
+        },
+        "libfp": {
+            "repository": "git+https://github.com/doir-lang/libfp.git",
+            "version": "4342d2b71a78cb459a7072aa15c3aa64a138a0f1"
+        }
+    },
+    "subConfigurations": {
+        "bc-threads": "library"
+    },
+    "configurations": [
+        {
+            "name": "library",
+            "targetType": "sourceLibrary"
+        },
+        {
+            "name": "unittest",
+            "targetType": "executable",
+            "mainSourceFile": "tests/runner.d",
+            "sourcePaths": ["source", "tests"],
+            "importPaths": ["source", "tests"],
+            "dflags-ldc": ["-betterC", "-checkaction=C"],
+            "dflags-dmd": ["-betterC", "-checkaction=C"]
+        }
+    ]
+}

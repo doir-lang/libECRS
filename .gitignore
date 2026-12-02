@@ -1,0 +1,12 @@
+.cache
+build*
+.dub
+*.o
+libecrs*
+dub.selections.json
+bin
+*.lst
+*.pdb
+perf.*
+__pycache__/
+*.pyc
