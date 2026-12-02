@@ -6,6 +6,7 @@ module runner;
 private alias modules = imported!"std.meta".AliasSeq!(
 	"ecrs.hooks",
 	"ecrs.registry",
+	"ecrs.storage",
 );
 
 private int runEveryTest() {
