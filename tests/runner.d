@@ -5,10 +5,13 @@ module runner;
 // `ecrs.package` only re-exports, so it has no tests of its own.
 private alias modules = imported!"std.meta".AliasSeq!(
 	"ecrs.hooks",
+	"ecrs.registry",
 );
 
 private int runEveryTest() {
 	cast(void) imported!"fp.testing".runTests!modules("libecrs");
+	// Releases the registry's process-lifetime tables, so a leak checker sees nothing outstanding.
+	imported!"ecrs.registry".free();
 	return 0;
 }
 
