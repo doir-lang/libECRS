@@ -32,6 +32,18 @@
             "importPaths": ["source", "tests"],
             "dflags-ldc": ["-betterC", "-checkaction=C"],
             "dflags-dmd": ["-betterC", "-checkaction=C"]
+        },
+        {
+            "name": "datalog-bench",
+            "targetType": "executable",
+            "targetPath": "bin",
+            "targetName": "datalog-bench",
+            "mainSourceFile": "tools/datalog_bench.d",
+            "sourcePaths": ["source"],
+            "sourceFiles": ["tools/datalog_bench.d"],
+            "importPaths": ["source"],
+            "dflags-ldc": ["-betterC", "-checkaction=C"],
+            "dflags-dmd": ["-betterC", "-checkaction=C"]
         }
     ]
 }
