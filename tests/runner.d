@@ -9,6 +9,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"ecrs.storage",
 	"ecrs.relation",
 	"ecrs.context.store",
+	"ecrs.context.remap",
 );
 
 private int runEveryTest() {
