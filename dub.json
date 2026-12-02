@@ -9,7 +9,7 @@
     "dependencies": {
         "bc-threads": {
             "repository": "git+https://github.com/doir-lang/bc-threads.git",
-            "version": "f65257e398e770d08f02268e18ef3654cef5bc88"
+            "version": "ab7dfc19f7183ada14740eff5cefea47e5f6f214"
         },
         "libfp": {
             "repository": "git+https://github.com/doir-lang/libfp.git",
@@ -42,6 +42,33 @@
             "sourcePaths": ["source"],
             "sourceFiles": ["tools/datalog_bench.d"],
             "importPaths": ["source"],
+            "dflags-ldc": ["-betterC", "-checkaction=C"],
+            "dflags-dmd": ["-betterC", "-checkaction=C"]
+        },
+        {
+            "name": "simple",
+            "targetType": "executable",
+            "mainSourceFile": "examples/simple.d",
+            "sourcePaths": ["source", "examples"],
+            "importPaths": ["source", "examples"],
+            "dflags-ldc": ["-betterC", "-checkaction=C"],
+            "dflags-dmd": ["-betterC", "-checkaction=C"]
+        },
+        {
+            "name": "simpsons",
+            "targetType": "executable",
+            "mainSourceFile": "examples/simpsons.d",
+            "sourcePaths": ["source", "examples"],
+            "importPaths": ["source", "examples"],
+            "dflags-ldc": ["-betterC", "-checkaction=C"],
+            "dflags-dmd": ["-betterC", "-checkaction=C"]
+        },
+        {
+            "name": "typeinference",
+            "targetType": "executable",
+            "mainSourceFile": "examples/typeinference.d",
+            "sourcePaths": ["source", "examples"],
+            "importPaths": ["source", "examples"],
             "dflags-ldc": ["-betterC", "-checkaction=C"],
             "dflags-dmd": ["-betterC", "-checkaction=C"]
         }
