@@ -343,3 +343,207 @@ private void endTransaction(ref ecrs.context.store.Context self, ref ecrs.contex
 
 	foreach (i; 0 .. self.storages.size) assert(!self.storages[i].journaled, "storage still journaled after transaction");
 }
+
+
+version(unittest) {
+	private struct Tracked {
+		int value;
+		__gshared int finalized;
+		void finalize() @nogc nothrow {
+			if (value != 0) ++finalized;
+			value = 0;
+		}
+	}
+
+	// Every kind of change a transaction journals; false at the first refused one.
+	private bool transactionScript(ref ecrs.context.store.Context context, ecrs.registry.EntityId kept, ecrs.registry.EntityId doomed) @trusted {
+		static import ecrs.relation;
+		alias Many = ecrs.relation.Relation!(ecrs.relation.dynamicArity);
+		ecrs.registry.EntityId fresh = ecrs.context.store.addEntity(context);
+		if (fresh == ecrs.registry.invalidEntity || ecrs.context.store.addComponent!Tracked(context, fresh) is null) return false;
+		ecrs.context.store.getForWriting!Tracked(context, fresh).value = 7;
+		Many list;
+		if (!fp.dynarray.pushBack(list.related, fresh)) return false;
+		if (!ecrs.context.store.setComponent!Many(context, kept, list)) return false;
+		if (!ecrs.context.store.setComponent!int(context, kept, 11) || !ecrs.context.store.setComponent!int(context, kept, 12)) return false;
+		if (!ecrs.context.store.removeComponent!Tracked(context, kept) || ecrs.context.store.addComponent!Tracked(context, kept) is null) return false;
+		ecrs.context.store.getForWriting!Tracked(context, kept).value = 9;
+		if (!ecrs.context.store.removeEntity(context, doomed)) return false;
+		ecrs.registry.EntityId brief = ecrs.context.store.addEntity(context);
+		if (brief == ecrs.registry.invalidEntity || !ecrs.context.store.setComponent!int(context, brief, 3) || !ecrs.context.store.removeEntity(context, brief)) return false;
+		// A component cleared in a transaction is journaled owner by owner, so a rollback brings each back.
+		if (!ecrs.context.store.setComponent!short(context, kept, 6)) return false;
+		return ecrs.context.store.clearComponent(context, ecrs.registry.componentId!short());
+	}
+
+	private fp.dynarray.DynamicArray!ubyte snapshot(ref ecrs.context.store.Context context) {
+		static import ecrs.serialization;
+		auto bytes = ecrs.serialization.serialize(context);
+		assert(!bytes.isNull, "snapshot serialized the store");
+		return bytes.get;
+	}
+}
+
+@system unittest {
+	// Transactions: a rollback restores the store exactly, even after any refused allocation, and allocates nothing itself; a commit keeps the changes.
+	static import ecrs.relation;
+	static import fp.testing;
+	alias Many = ecrs.relation.Relation!(ecrs.relation.dynamicArity);
+
+	size_t refusals = 0;
+	foreach (commit; [false, true])
+		for (size_t budget = 0;; ++budget) {
+			Tracked.finalized = 0;
+			auto context = ecrs.context.store.create();
+			scope(exit) ecrs.context.store.free(context);
+			ecrs.registry.EntityId kept = ecrs.context.store.addEntity(context), doomed = ecrs.context.store.addEntity(context), freed = ecrs.context.store.addEntity(context);
+			// `freed`'s components leave holes, which the transaction's additions reuse and a rollback must give back in order.
+			ecrs.context.store.addComponent!Tracked(context, freed).value = 3;
+			assert(ecrs.context.store.setComponent!int(context, freed, 5), "component value was set");
+			assert(ecrs.context.store.setComponent!int(context, kept, 10), "kept's int set");
+			assert(ecrs.context.store.setComponent!short(context, doomed, 4), "doomed's short set");
+			Many list;
+			assert(fp.dynarray.pushBack(list.related, doomed), "doomed appended to the relation");
+			assert(ecrs.context.store.setComponent!Many(context, kept, list), "component value was set");
+			ecrs.context.store.addComponent!Tracked(context, kept).value = 1;
+			ecrs.context.store.addComponent!Tracked(context, doomed).value = 2;
+			assert(ecrs.context.store.removeEntity(context, freed), "entity was removed");
+			Tracked.finalized = 0;
+			int* held = &ecrs.context.store.getForWriting!int(context, kept);
+			auto before = snapshot(context);
+			scope(exit) fp.dynarray.free(before);
+
+			assert(!inTransaction(context), "no transaction is open");
+			beginTransaction(context);
+			assert(inTransaction(context), "transaction is open");
+			auto previous = fp.testing.limitAllocations(budget);
+			immutable done = transactionScript(context, kept, doomed);
+			if (!done) ++refusals;
+			if (!done || !commit) {
+				// Nothing is left to allocate with: the rollback must manage without.
+				fp.testing.restoreAllocator(previous);
+				previous = fp.testing.limitAllocations(0);
+				rollbackTransaction(context);
+				fp.testing.restoreAllocator(previous);
+				auto after = snapshot(context);
+				scope(exit) fp.dynarray.free(after);
+				assert(after.slice == before.slice, "rollback restored serialized store state identically");
+				if (done) assert(Tracked.finalized == 2, "rollback ended the two Tracked the script added"); // fresh's and kept's new Tracked, once each
+				assert(ecrs.context.store.getComponent!Tracked(context, kept).value == 1, "rollback restored kept's Tracked");
+				assert(ecrs.context.store.getComponent!Tracked(context, doomed).value == 2, "rollback restored doomed's Tracked");
+				assert(&ecrs.context.store.getComponent!int(context, kept) is held, "rollback kept kept's int in place");
+				assert(*held == 10, "rollback restored kept's int");
+				assert(ecrs.context.store.addEntity(context) == freed, "rollback restored the freelist"); // the freelist is back too
+				if (done) break;
+				continue;
+			}
+			fp.testing.restoreAllocator(previous);
+			assert(Tracked.finalized == 0, "no lifetime ended before the commit");
+			commitTransaction(context);
+			assert(!inTransaction(context), "commit closed the transaction");
+			assert(!ecrs.context.store.hasComponent!short(context, kept), "the committed removal of kept's short stays");
+			assert(Tracked.finalized == 2, "commit ended kept's old Tracked and doomed's"); // kept's old Tracked and doomed's
+			assert(&ecrs.context.store.getComponent!int(context, kept) is held, "commit kept kept's int in place");
+			assert(*held == 12, "commit kept the new int value");
+			assert(ecrs.context.store.getComponent!Tracked(context, kept).value == 9, "commit kept kept's new Tracked");
+			assert(ecrs.context.store.getComponent!Many(context, kept).related[0] == 4, "commit kept the relabelled relation");
+			assert(!ecrs.context.store.hasComponent!short(context, doomed), "the committed removal of doomed's short stays");
+			assert(context.indexTable[doomed].isNull, "the removed entity's index list was released");
+			assert(ecrs.context.store.entityCount(context) == 3, "commit kept the live entity count");
+			assert(context.indexTable.size == 6, "commit kept the added entities' slots");
+			break;
+		}
+	assert(refusals >= 20, "every allocation in the script was refused in turn, once per mode");
+
+	// Freeing a context with a transaction open keeps its changes and ends every lifetime once.
+	Tracked.finalized = 0;
+	{
+		auto context = ecrs.context.store.create();
+		scope(exit) ecrs.context.store.free(context);
+		ecrs.registry.EntityId entity = ecrs.context.store.addEntity(context);
+		ecrs.context.store.addComponent!Tracked(context, entity).value = 1;
+		beginTransaction(context);
+		assert(ecrs.context.store.setComponent!Tracked(context, entity, Tracked(2)), "component value was set");
+		assert(ecrs.context.store.removeComponent!Tracked(context, entity), "component was removed");
+		assert(Tracked.finalized == 0, "no lifetime ends before the context is freed");
+	}
+	assert(Tracked.finalized == 2, "freeing the context ended each lifetime once");
+}
+
+@system unittest {
+	// Concurrent writes: threads change components of their own entities inside a transaction, which a rollback undoes exactly and a commit keeps.
+	static import bc.threadpool;
+	static struct Job { ecrs.context.store.Context* context; ecrs.registry.EntityId first; size_t count; bool ok; }
+	static void write(void* argument) @nogc nothrow {
+		auto job = cast(Job*) argument;
+		job.ok = true;
+		foreach (i; 0 .. job.count) {
+			immutable entity = cast(ecrs.registry.EntityId) (job.first + i);
+			job.ok &= ecrs.context.store.setComponent!int(*job.context, entity, cast(int) entity)
+				&& ecrs.context.store.setComponent!short(*job.context, entity, 7)
+				&& ecrs.context.store.setComponent!int(*job.context, entity, cast(int) entity * 2);
+			if (entity % 3 == 0) job.ok &= ecrs.context.store.removeComponent!short(*job.context, entity);
+		}
+	}
+	auto pool = bc.threadpool.create(4);
+	assert(pool !is null, "thread pool created");
+	scope(exit) bc.threadpool.free(pool);
+	foreach (commit; [false, true]) {
+		auto context = ecrs.context.store.create();
+		scope(exit) ecrs.context.store.free(context);
+		ecrs.registry.EntityId kept = ecrs.context.store.addEntity(context);
+		assert(ecrs.context.store.setComponent!int(context, kept, 1), "component value was set");
+		auto before = snapshot(context);
+		scope(exit) fp.dynarray.free(before);
+		beginTransaction(context);
+		immutable first = ecrs.context.store.addEntities(context, 400);
+		assert(first != ecrs.registry.invalidEntity, "addEntities reserved a block of ids");
+		Job[8] jobs;
+		bc.threadpool.Job[8] work;
+		foreach (i, ref job; jobs) {
+			job = Job(&context, cast(ecrs.registry.EntityId) (first + i * 50), 50);
+			work[i] = bc.threadpool.Job(&write, &job);
+		}
+		// A reservation given back, as a step failing before the phase opens would, leaves the storages as they were.
+		immutable slots = ecrs.storage.slotCount(*context.getStorage!int());
+		assert(reserveConcurrentAdds!int(context, 400), "reserved slots for concurrent additions");
+		cancelConcurrentAdds(context);
+		assert(ecrs.storage.slotCount(*context.getStorage!int()) == slots, "a cancelled reservation leaves the slot count");
+		assert(!context.getStorage!int().claimLimit, "a cancelled reservation leaves no claim limit");
+		assert(reserveConcurrentAdds!int(context, 400), "reserved int slots for concurrent additions");
+		assert(reserveConcurrentAdds!short(context, 400), "reserved short slots for concurrent additions");
+		beginConcurrentWrites(context);
+		assert(bc.threadpool.run(pool, work[]), "thread pool executed batch");
+		endConcurrentWrites(context);
+		foreach (ref job; jobs) assert(job.ok, "every job added its components");
+		if (!commit) {
+			rollbackTransaction(context);
+			auto after = snapshot(context);
+			scope(exit) fp.dynarray.free(after);
+			assert(after.slice == before.slice, "rollback restored serialized store state identically");
+			continue;
+		}
+		commitTransaction(context);
+		foreach (i; 0 .. 400) {
+			immutable entity = cast(ecrs.registry.EntityId) (first + i);
+			assert(ecrs.context.store.getComponent!int(context, entity) == entity * 2, "each committed int holds its job's value");
+			assert(ecrs.context.store.hasComponent!short(context, entity) == (entity % 3 != 0), "each committed short is present unless its job removed it");
+		}
+
+		// A storage only written in place, never prepared, still counts the phase as a change; one only read does not.
+		immutable written = ecrs.context.store.generation(context, ecrs.registry.componentId!int());
+		immutable read = ecrs.context.store.generation(context, ecrs.registry.componentId!short());
+		beginConcurrentWrites(context);
+		ecrs.context.store.getForWriting!int(context, first) = 9;
+		cast(void) ecrs.context.store.getComponent!short(cast(const) context, first % 3 ? first : cast(ecrs.registry.EntityId) (first + 1));
+		endConcurrentWrites(context);
+		assert(ecrs.context.store.generation(context, ecrs.registry.componentId!int()) > written, "storage generation advanced after mutation");
+		assert(ecrs.context.store.generation(context, ecrs.registry.componentId!short()) == read, "storage generation stayed unchanged");
+
+		// Slots prepared and never claimed are given back when the phase ends.
+		assert(reserveConcurrentAdds!long(context, 5), "reserved slots for concurrent additions");
+		beginConcurrentWrites(context);
+		endConcurrentWrites(context);
+		assert(ecrs.storage.slotCount(context.storages[ecrs.registry.componentId!long()]) == 0, "slots prepared and never claimed are given back");
+	}
+}
