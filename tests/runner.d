@@ -12,6 +12,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"ecrs.context.transaction",
 	"ecrs.context.remap",
 	"ecrs.serialization",
+	"ecrs.tree",
 	"store_hammer",
 );
 
