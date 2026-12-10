@@ -3,7 +3,7 @@
 /// Entity ids (including freed ones) round-trip identically, so components that store entity ids—such as `ecrs.relation.Relation`—do not need remapping on load.
 /// Plain-data components are copied as raw bytes; types with custom `serialize`/`deserialize` hooks (such as dynamic relations) use those hooks instead; opaque types containing pointers without custom hooks are skipped.
 /// Components are matched by their registered name, so register all saved types (e.g. via `ecrs.registry.register`) before calling `deserialize`.
-/// The format uses native endianness and struct layout.
+/// The format uses native endianness and struct layout; a binary from another endianness fails the native-endian version check.
 module ecrs.serialization;
 
 static import ecrs.context;
@@ -102,6 +102,8 @@ bool deserialize(ref ecrs.context.Context self, const(ubyte)[] data) {
 // Layout: magic, version, entity table size, freelist, then sections of (name, size, encoded, count, records).
 private immutable char[4] magic = "ECRS";
 private enum uint formatVersion = 2;
+// Non-palindromic native-endian version rejects binaries from the opposite endianness with zero extra header bytes.
+static assert(((formatVersion >> 24) | ((formatVersion >> 8) & 0x0000_FF00u) | ((formatVersion << 8) & 0x00FF_0000u) | (formatVersion << 24)) != formatVersion, "formatVersion must not be byte-order symmetric");
 private enum size_t maxEntities = 1 << 24;
 
 // wrapper: views a value as the bytes the encoding writes
@@ -367,6 +369,12 @@ private bool readContext(ref ecrs.context.Context self, const(ubyte)[] data) @tr
 	auto corrupt = fp.dynarray.slice(corruptBytes);
 	corrupt[0] = 'X';
 	assert(!deserialize(context, corrupt), "data with a bad magic is refused");
+
+	// Byte-swapping the native-endian version simulates a binary from the opposite endianness.
+	fp.lifecycle.copy(corrupt, data);
+	ubyte[4] swappedVersion = [data[7], data[6], data[5], data[4]];
+	fp.lifecycle.copy(corrupt[4 .. 8], swappedVersion[]);
+	assert(!deserialize(context, corrupt), "data from the opposite endianness is refused");
 
 	enum name = ecrs.registry.componentName!Stamp;
 	bool renamed = false;
