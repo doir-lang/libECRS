@@ -9,11 +9,11 @@
     "dependencies": {
         "bc-threads": {
             "repository": "git+https://github.com/doir-lang/bc-threads.git",
-            "version": "ab7dfc19f7183ada14740eff5cefea47e5f6f214"
+            "version": "6968d7453928cb66a5447ee31ab6e2628228af7a"
         },
         "libfp": {
             "repository": "git+https://github.com/doir-lang/libfp.git",
-            "version": "4342d2b71a78cb459a7072aa15c3aa64a138a0f1"
+            "version": "43a62dc75c3be71cb3ba162bf55d12da8b2aa5e7"
         }
     },
     "subConfigurations": {
