@@ -41,7 +41,7 @@ alias CompactComponentId = uint;
 /// assert(freshId() == first + 1);
 /// ---
 ComponentId freshId() {
-	immutable id = core.atomic.atomicOp!"+="(idCounter, 1) - 1;
+	immutable id = core.atomic.atomicOp!"+="(activeState.idCounter, 1) - 1;
 
 	assert(id < fp.pointer.allocationRefused, "component ids exhausted");
 	return id;
@@ -69,7 +69,7 @@ ComponentId freshId() {
 /// assert(elementSizeOf(id) == 8);
 /// ---
 ComponentId registerType(const(char)[] name, ComponentId componentId, size_t typeSize, Hooks hooks = Hooks.init) @trusted {
-	return registerTypeLocked(registry.write.value, name, componentId, typeSize, hooks);
+	return registerTypeLocked(activeState.registry.write.value, name, componentId, typeSize, hooks);
 }
 
 /// Compile-time registry name for component `(T, unique)`: `T`'s fully qualified name, with `#unique` appended when `unique != 0`.
@@ -111,17 +111,33 @@ template componentName(T, size_t unique = 0) {
 ComponentId componentId(T, size_t unique = 0)() @trusted {
 	static shared ComponentId id = fp.pointer.notFound;
 	static shared size_t cachedEpoch = 0;
-	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(cachedEpoch) == core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(epoch))
+	static shared size_t cachedAttachment = 0;
+	auto state = activeState;
+	immutable currentAttachment = core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(attachEpoch);
+	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(cachedAttachment) == currentAttachment
+		&& core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(cachedEpoch) == core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(state.epoch))
 		return core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(id);
 
-	auto tables = registry.write;
-	immutable current = core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(epoch);
-	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(cachedEpoch) != current) {
-		immutable registered = registerTypeLocked(tables.value, componentName!(T, unique), freshId(), T.sizeof, hooksFor!T());
+	auto tables = state.registry.write;
+	immutable current = core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(state.epoch);
+	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(cachedAttachment) != currentAttachment
+		|| core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(cachedEpoch) != current) {
+		immutable name = componentName!(T, unique);
+		ComponentId registered = fp.pointer.notFound;
+		if (!tables.value.byName.isNull) {
+			const existing = fp.hashtable.find(ByName(tables.value.records.slice), tables.value.byName, name);
+			if (existing !is null) {
+				assert(tables.value.records[*existing].size == T.sizeof, "component name already registered with different size");
+				registered = *existing;
+			}
+		}
+		if (registered == fp.pointer.notFound)
+			registered = registerTypeLocked(tables.value, name, freshId(), T.sizeof, hooksFor!T());
 		if (registered == fp.pointer.notFound) return fp.pointer.notFound;
 		assert(registered < tables.value.records.size, "registered id has no record");
 		core.atomic.atomicStore!(core.atomic.MemoryOrder.raw)(id, registered);
 		core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(cachedEpoch, current);
+		core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(cachedAttachment, currentAttachment);
 	}
 	immutable result = core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(id);
 
@@ -166,7 +182,7 @@ bool register(Ts...)() {
 ComponentId idOf(S)(S name) @trusted if (fp.string.isStringLike!S) {
 	static if (is(S : const(char)[])) auto nameSlice = name;
 	else auto nameSlice = fp.string.sliceTerminated(name);
-	auto tables = bc.monitor.read(registry);
+	auto tables = bc.monitor.read(activeState.registry);
 	auto found = fp.hashtable.find(ByName(tables.value.records.slice), tables.value.byName, nameSlice);
 
 	assert(found is null || *found < tables.value.records.size, "name index points past records");
@@ -186,7 +202,7 @@ ComponentId idOf(S)(S name) @trusted if (fp.string.isStringLike!S) {
 /// assert(elementSizeOf(fp.pointer.notFound) == fp.pointer.notFound);
 /// ---
 size_t elementSizeOf(ComponentId componentId) @trusted {
-	auto tables = bc.monitor.read(registry);
+	auto tables = bc.monitor.read(activeState.registry);
 	if (componentId >= tables.value.records.size) return fp.pointer.notFound;
 
 	assert(tables.value.records[componentId].name.ptr !is null || tables.value.records[componentId].size == fp.pointer.notFound, "size recorded for unregistered id");
@@ -206,7 +222,7 @@ size_t elementSizeOf(ComponentId componentId) @trusted {
 /// assert(hooksOf(fp.pointer.notFound) == Hooks.init);
 /// ---
 Hooks hooksOf(ComponentId componentId) @trusted {
-	auto tables = bc.monitor.read(registry);
+	auto tables = bc.monitor.read(activeState.registry);
 	if (componentId >= tables.value.records.size) return Hooks.init;
 
 	assert((tables.value.records[componentId].hooks.serializeFunction is null) == (tables.value.records[componentId].hooks.deserializeFunction is null), "asymmetric serialization hooks");
@@ -229,7 +245,7 @@ Hooks hooksOf(ComponentId componentId) @trusted {
 /// setRelationTraits(id, 0);
 /// ---
 void setRelationTraits(ComponentId componentId, uint traits) @trusted {
-	with (registry.write) {
+	with (activeState.registry.write) {
 		auto records = value.records.slice;
 		assert(componentId < records.length, "traits on id past records");
 		assert(records[componentId].name.ptr !is null, "traits on unregistered component");
@@ -238,7 +254,7 @@ void setRelationTraits(ComponentId componentId, uint traits) @trusted {
 		records[componentId].hooks.shape.traits = cast(ubyte) traits;
 		assert(validateTables(value), "registry invariants violated after setting traits");
 	}
-	core.atomic.atomicOp!"+="(traitChanges, 1);
+	core.atomic.atomicOp!"+="(activeState.traitChanges, 1);
 }
 
 /// Ditto, for component `(T, unique)`.
@@ -274,7 +290,7 @@ template setRelationTraits(T, size_t unique = 0) {
 /// setRelationTraits(componentId!Near(), 0);
 /// assert(traitsGeneration() == before + 1);
 /// ---
-size_t traitsGeneration() { return core.atomic.atomicLoad(traitChanges); }
+size_t traitsGeneration() { return core.atomic.atomicLoad(activeState.traitChanges); }
 
 /// The name registered for `componentId`, which lives until `free`, or null for an unknown id.
 ///
@@ -289,7 +305,7 @@ size_t traitsGeneration() { return core.atomic.atomicLoad(traitChanges); }
 /// assert(nameOf(fp.pointer.notFound) is null);
 /// ---
 const(char)* nameOf(ComponentId componentId) @trusted {
-	auto tables = bc.monitor.read(registry);
+	auto tables = bc.monitor.read(activeState.registry);
 	if (componentId >= tables.value.records.size) return null;
 	const name = tables.value.records[componentId].name.ptr;
 
@@ -308,8 +324,39 @@ const(char)* nameOf(ComponentId componentId) @trusted {
 /// assert(validateInvariants());
 /// ---
 bool validateInvariants() @trusted {
-	auto tables = bc.monitor.read(registry);
+	auto tables = bc.monitor.read(activeState.registry);
 	return validateTables(tables.value);
+}
+
+// wrapper: exposes the active registry state handle for shared-library plugins
+/// Returns an opaque handle to the active global registry so dynamically loaded libraries can share one registry via `attachRegistry`.
+///
+/// Returns: Non-null opaque handle to the active component registry.
+///
+/// Examples:
+/// ---
+/// assert(registryHandle() !is null);
+/// ---
+void* registryHandle() @trusted { return activeState; }
+
+/// Attaches this binary's component registry to the host registry identified by `handle` (from `registryHandle`), or restores the local default when `handle` is null.
+/// Call during plugin initialization before querying host contexts so every `ComponentId` agrees across shared-library boundaries.
+/// Must not be called while other threads are accessing the registry.
+///
+/// Params:
+///   handle = Opaque handle returned by `registryHandle`, or null to restore the local default registry.
+///
+/// Examples:
+/// ---
+/// void* handle = registryHandle();
+/// attachRegistry(handle);
+/// assert(registryHandle() is handle);
+/// ---
+void attachRegistry(void* handle) @trusted {
+	auto target = handle is null ? &defaultState : cast(RegistryState*) handle;
+	if (target is activeState) return;
+	activeState = target;
+	core.atomic.atomicOp!"+="(attachEpoch, 1);
 }
 
 /// Releases all memory held by the global registry and resets it to an empty state (useful for clean shutdown under leak checkers).
@@ -324,13 +371,13 @@ bool validateInvariants() @trusted {
 /// assert(componentId!dchar() == 0);
 /// ---
 void free() @trusted {
-	auto tables = registry.write;
+	auto tables = activeState.registry.write;
 	assert(validateTables(tables.value), "registry invariants violated before free");
 
 	fp.hashtable.free(tables.value.byName);
 	fp.dynarray.free(tables.value.records);
-	core.atomic.atomicStore(idCounter, 0);
-	core.atomic.atomicOp!"+="(epoch, 1);
+	core.atomic.atomicStore(activeState.idCounter, 0);
+	core.atomic.atomicOp!"+="(activeState.epoch, 1);
 
 	assert(tables.value.byName.isNull, "name index not freed");
 	assert(tables.value.records.isNull, "records not freed");
@@ -364,11 +411,18 @@ private struct ByName {
 }
 
 // Behind a spinlock rather than `bc.mutex`, which `create` allocates and so would itself need a race-free lazy initialization.
-private __gshared bc.monitor.Monitor!Tables registry;
-private shared ComponentId idCounter = 0;
-// Bumped by `free` so every id `componentId` cached is registered afresh; starting at 1 means a fresh cache never matches.
-private shared size_t epoch = 1;
-private shared size_t traitChanges = 0;
+private struct RegistryState {
+	bc.monitor.Monitor!Tables registry;
+	shared ComponentId idCounter = 0;
+	// Bumped by `free` so every id `componentId` cached is registered afresh; starting at 1 means a fresh cache never matches.
+	shared size_t epoch = 1;
+	shared size_t traitChanges = 0;
+}
+
+private __gshared RegistryState defaultState;
+private __gshared RegistryState* activeState = &defaultState;
+// Bumped by `attachRegistry` so every cached `componentId` re-resolves against the newly attached registry.
+private shared size_t attachEpoch = 1;
 
 // fp.hashtable and fp.dynarray may reallocate on growth, so these fields, never local copies, must be what every insert is handed.
 private struct Tables {
@@ -692,5 +746,21 @@ version(unittest) {
 	assert(validateInvariants(), "empty registry violates invariants");
 	assert(registerType("SparseGap", 3, 4) == 3, "sparse registration succeeded");
 	assert(validateInvariants(), "sparse registry violates invariants");
+	free();
+
+	// Attaching another registry re-resolves cached ids and reuses already-registered names across DSO boundaries.
+	static struct SharedAcrossDso { long payload; }
+	immutable localId = componentId!SharedAcrossDso();
+	RegistryState hostState;
+	attachRegistry(&hostState);
+	assert(registryHandle() is &hostState, "attachRegistry activates supplied registry");
+	attachRegistry(&hostState);
+	immutable preRegistered = registerType(componentName!SharedAcrossDso, 7, SharedAcrossDso.sizeof, hooksFor!SharedAcrossDso());
+	assert(preRegistered == 7, "pre-registers component name in attached registry");
+	assert(componentId!SharedAcrossDso() == 7, "componentId reuses existing id in attached registry");
+	free();
+	attachRegistry(null);
+	assert(registryHandle() is &defaultState, "null handle restores default registry");
+	assert(componentId!SharedAcrossDso() == localId, "restored registry keeps original component id");
 	free();
 }
