@@ -132,7 +132,7 @@ PUSHED = [
 PLATFORM = re.compile(r'\bcore\s*\.\s*(?:sys|stdc)\s*\.')
 
 PROTOCOL_HOOKS = {
-	'remapEntities', 'finalize', 'moveTo', 'copyTo', 'opCall', 'compute', 'empty', 'front', 'popFront', 'back', 'popBack', 'save',
+	'remapEntities', 'visitEntities', 'finalize', 'moveTo', 'copyTo', 'opCall', 'compute', 'empty', 'front', 'popFront', 'back', 'popBack', 'save',
 	'opIndex', 'opSlice', 'opDollar', 'opEquals', 'opCmp', 'opAssign', 'opApply', 'opUnary', 'opBinary', 'opCast', 'toHash',
 	'contentHash', 'equal', 'serialize', 'deserialize', 'keyEqual', 'keyHash', 'valueEqual', 'cycleFallback', 'describeKey', 'main', 'keyOf', 'hash',
 }

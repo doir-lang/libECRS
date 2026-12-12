@@ -179,6 +179,35 @@ mixin template Relates(size_t arity = ecrs.relation.dynamicArity, ecrs.relation.
 		ecrs.relation.remapBesides!"related"(self, remap);
 	}
 
+	/// The entity traversal hook `ecrs.registry.hasVisitEntities` detects: calls `visitor(entity, userData)` for every entity id in `slots` and every field besides `related`.
+	///
+	/// Params:
+	///   self = Relation component instance to inspect.
+	///   visitor = Callback receiving each entity id.
+	///   userData = Opaque pointer forwarded to `visitor`.
+	///
+	/// Examples:
+	/// ---
+	/// ecrs.relation.Relation!1 next;
+	/// next.related[0] = 4;
+	/// ecrs.registry.EntityId seen = ecrs.registry.invalidEntity;
+	/// static void record(ecrs.registry.EntityId id, void* data) @nogc nothrow { *cast(ecrs.registry.EntityId*) data = id; }
+	/// ecrs.relation.Relation!1.visitEntities(next, &record, &seen);
+	/// assert(seen == 4);
+	/// ---
+	static void visitEntities(ref const typeof(this) self, ecrs.registry.EntityVisitor visitor, void* userData) @nogc nothrow {
+		assert(visitor !is null, "entity visitor is null");
+
+		foreach (ref slot; slots(self)) {
+			static if (holdsTerms) {
+				if (!slot.isVariable) visitor(slot.constant, userData);
+			} else {
+				visitor(slot, userData);
+			}
+		}
+		ecrs.relation.visitBesides!"related"(self, visitor, userData);
+	}
+
 	/// Hashes the slots, a variable by its `variableId` and an entity by its id, so equal relations hash alike whatever their storage.
 	///
 	/// Params:
@@ -426,6 +455,37 @@ void remapHeldIds(T)(ref T value, const(ecrs.registry.EntityId)[] remap) {
 	}
 }
 
+// bounded: the nesting of `T`'s fields and elements, at compile time
+/// Reports every entity id inside `value` to `visitor(id, userData)`.
+/// Calls `T.visitEntities` if defined; otherwise recurses into every struct field and static array element automatically.
+///
+/// Params:
+///   value = Value whose nested entity ids are visited.
+///   visitor = Callback receiving each entity id.
+///   userData = Opaque pointer forwarded to `visitor`.
+///
+/// Examples:
+/// ---
+/// static struct Owner { mixin Relates!"owner"; }
+/// static struct Entry { Owner by; int weight; }
+/// Entry entry;
+/// entry.by.owner = 7;
+/// ecrs.registry.EntityId seen = ecrs.registry.invalidEntity;
+/// static void record(ecrs.registry.EntityId id, void* data) @nogc nothrow { *cast(ecrs.registry.EntityId*) data = id; }
+/// visitHeldIds(entry, &record, &seen);
+/// assert(seen == 7);
+/// ---
+void visitHeldIds(T)(ref const T value, ecrs.registry.EntityVisitor visitor, void* userData) {
+	assert(visitor !is null, "entity visitor is null");
+
+	static if (ecrs.registry.hasVisitEntities!T) T.visitEntities(value, visitor, userData);
+	else static if (is(T == struct)) {
+		static foreach (i; 0 .. T.tupleof.length) visitHeldIds(value.tupleof[i], visitor, userData);
+	} else static if (__traits(isStaticArray, T)) {
+		foreach (ref element; value) visitHeldIds(element, visitor, userData);
+	}
+}
+
 /// Mixin that adds a growable `DynamicArray!E` named `field` (default `"items"`) along with automatic `remapEntities`, `contentHash`, `equal`, `finalize`, and `copyTo` hooks.
 /// Use this for components that own a list of structs containing entity ids (such as `Relates` fields) so entity renumbering, cleanup, and copying happen automatically.
 ///
@@ -475,6 +535,31 @@ mixin template RelatesEach(E, string field = "items") {
 
 		foreach (ref element; fp.dynarray.slice(__traits(getMember, self, field))) ecrs.relation.remapHeldIds(element, remap);
 		ecrs.relation.remapBesides!field(self, remap);
+	}
+
+	/// The entity traversal hook `ecrs.registry.hasVisitEntities` detects: reports every entity id every element and every field besides `field` holds.
+	///
+	/// Params:
+	///   self = Relation list component instance to inspect.
+	///   visitor = Callback receiving each entity id.
+	///   userData = Opaque pointer forwarded to `visitor`.
+	///
+	/// Examples:
+	/// ---
+	/// static struct Owners { mixin ecrs.relation.RelatesEach!(ecrs.relation.Relation!1); }
+	/// Owners list;
+	/// scope(exit) list.finalize();
+	/// assert(fp.dynarray.pushBack(list.items, ecrs.relation.Relation!1([6])));
+	/// ecrs.registry.EntityId seen = ecrs.registry.invalidEntity;
+	/// static void record(ecrs.registry.EntityId id, void* data) @nogc nothrow { *cast(ecrs.registry.EntityId*) data = id; }
+	/// Owners.visitEntities(list, &record, &seen);
+	/// assert(seen == 6);
+	/// ---
+	static void visitEntities(ref const typeof(this) self, ecrs.registry.EntityVisitor visitor, void* userData) @nogc nothrow {
+		assert(visitor !is null, "entity visitor is null");
+
+		foreach (ref element; fp.dynarray.slice(__traits(getMember, self, field))) ecrs.relation.visitHeldIds(element, visitor, userData);
+		ecrs.relation.visitBesides!field(self, visitor, userData);
 	}
 
 	/// Hashes the elements in order, each through `fp.lifecycle.contentHash`.
@@ -567,6 +652,97 @@ mixin template RelatesEach(E, string field = "items") {
 		if (ecrs.relation.copyBesides!field(destination, this)) return true;
 		fp.dynarray.free(__traits(getMember, destination, field));
 		return false;
+	}
+
+	/// The encoding hooks `ecrs.registry.hasSerialize` detects: the element count, each element, then the fields besides `field`, declared when both `E` and the remaining fields are encodable.
+	///
+	/// Params:
+	///   self = Relation list to encode.
+	///   out_ = Buffer the encoding is appended to.
+	///
+	/// Returns: False if allocation fails.
+	///
+	/// Examples:
+	/// ---
+	/// static struct Owners { mixin ecrs.relation.RelatesEach!(ecrs.relation.Relation!1); }
+	/// Owners list, copy;
+	/// scope(exit) list.finalize();
+	/// scope(exit) copy.finalize();
+	/// assert(fp.dynarray.pushBack(list.items, ecrs.relation.Relation!1([7])));
+	/// fp.dynarray.DynamicArray!ubyte bytes;
+	/// scope(exit) fp.dynarray.free(bytes);
+	/// assert(Owners.serialize(list, bytes));
+	/// const(ubyte)[] data = fp.dynarray.slice(bytes);
+	/// assert(Owners.deserialize(copy, data));
+	/// assert(data.length == 0);
+	/// assert(copy.items[0].related[0] == 7);
+	/// ---
+	static bool serialize()(const ref typeof(this) self, ref fp.dynarray.DynamicArray!ubyte out_) @trusted @nogc nothrow
+		if ((ecrs.registry.hasSerialize!E || fp.lifecycle.isBitMoveable!E) && ecrs.relation.encodableBesides!(field, typeof(this)))
+	{
+		auto items = fp.dynarray.slice(__traits(getMember, self, field));
+		immutable ulong count = items.length;
+		if (!fp.dynarray.concatenate(out_, (cast(const(ubyte)*) &count)[0 .. count.sizeof])) return false;
+		static if (ecrs.registry.hasSerialize!E) {
+			foreach (ref element; items)
+				if (!E.serialize(element, out_)) return false;
+		} else {
+			if (count > 0 && !fp.dynarray.concatenate(out_, (cast(const(ubyte)*) items.ptr)[0 .. cast(size_t) count * E.sizeof])) return false;
+		}
+		return ecrs.relation.serializeBesides!field(self, out_);
+	}
+
+	/// Ditto, reading what `serialize` wrote into the empty `self` and advancing `data` past it.
+	/// Returns false if `data` is malformed or allocation fails, leaving `self` empty and `data` unchanged.
+	///
+	/// Params:
+	///   self = Empty relation list to decode into.
+	///   data = Input byte slice advanced past the consumed bytes.
+	///
+	/// Returns: True on success, or false if `data` is malformed or allocation failed.
+	///
+	/// Examples:
+	/// ---
+	/// static struct Owners { mixin ecrs.relation.RelatesEach!(ecrs.relation.Relation!1); }
+	/// Owners list;
+	/// static immutable ubyte[2] bytes = [1, 0];
+	/// const(ubyte)[] truncated = bytes[];
+	/// assert(!Owners.deserialize(list, truncated));
+	/// assert(list.items.isNull);
+	/// assert(truncated.length == 2);
+	/// ---
+	static bool deserialize()(ref typeof(this) self, ref const(ubyte)[] data) @trusted @nogc nothrow
+		if ((ecrs.registry.hasSerialize!E || fp.lifecycle.isBitMoveable!E) && ecrs.relation.encodableBesides!(field, typeof(this)))
+	{
+		ulong count;
+		if (data.length < count.sizeof) return false;
+		fp.lifecycle.copy((cast(ubyte*) &count)[0 .. count.sizeof], data[0 .. count.sizeof]);
+		auto rest = data[count.sizeof .. $];
+		static if (ecrs.registry.hasSerialize!E) {
+			if (count > rest.length) return false;
+			foreach (_; 0 .. cast(size_t) count) {
+				E element;
+				if (!E.deserialize(element, rest) || !fp.dynarray.pushBack(__traits(getMember, self, field), element)) {
+					fp.lifecycle.endLifetime(element);
+					self.finalize();
+					return false;
+				}
+			}
+		} else {
+			if (count > rest.length / E.sizeof) return false;
+			immutable bytes = cast(size_t) count * E.sizeof;
+			if (count > 0) {
+				if (fp.dynarray.growToSize(__traits(getMember, self, field), cast(size_t) count) is null) return false;
+				fp.lifecycle.copy((cast(ubyte*) __traits(getMember, self, field).ptr)[0 .. bytes], rest[0 .. bytes]);
+			}
+			rest = rest[bytes .. $];
+		}
+		if (!ecrs.relation.deserializeBesides!field(self, rest)) {
+			self.finalize();
+			return false;
+		}
+		data = rest;
+		return true;
 	}
 }
 
@@ -698,6 +874,32 @@ void remapBesides(string skip, T)(ref T value, const(ecrs.registry.EntityId)[] r
 	static foreach (i; 0 .. T.tupleof.length)
 		static if (__traits(identifier, T.tupleof[i]) != skip)
 			remapHeldIds(value.tupleof[i], remap);
+}
+
+/// Visits every entity id every field of `T` but `skip` holds, through `visitHeldIds`.
+///
+/// Params:
+///   skip = Name of the field to leave out.
+///   value = Struct whose fields other than `skip` are visited.
+///   visitor = Callback receiving each entity id.
+///   userData = Opaque pointer forwarded to `visitor`.
+///
+/// Examples:
+/// ---
+/// static struct Pair { mixin Relates; Relation!1 other; }
+/// Pair pair;
+/// pair.other.related[0] = 5;
+/// ecrs.registry.EntityId seen = ecrs.registry.invalidEntity;
+/// static void record(ecrs.registry.EntityId id, void* data) @nogc nothrow { *cast(ecrs.registry.EntityId*) data = id; }
+/// visitBesides!"related"(pair, &record, &seen);
+/// assert(seen == 5);
+/// ---
+void visitBesides(string skip, T)(ref const T value, ecrs.registry.EntityVisitor visitor, void* userData) {
+	assert(visitor !is null, "entity visitor is null");
+
+	static foreach (i; 0 .. T.tupleof.length)
+		static if (__traits(identifier, T.tupleof[i]) != skip)
+			visitHeldIds(value.tupleof[i], visitor, userData);
 }
 
 /// Whether every field of `T` but `skip` can be encoded: it has encoding hooks of its own, as `ecrs.registry.hasSerialize` detects, or its lifetime is its bytes.
@@ -1091,4 +1293,33 @@ bool deserializeBesides(string skip, T)(ref T value, ref const(ubyte)[] data) @t
 	assert(noted.copyTo(notedCopy), "copy within budget succeeded");
 	assert(Noted.equal(noted, notedCopy), "the copy equals its original");
 	notedCopy.finalize();
+
+	// RelatesEach exposes visitEntities and serializes when its element type is encodable.
+	static struct SimpleLog { mixin RelatesEach!(Relation!1, "entries"); }
+	static assert(ecrs.registry.hasVisitEntities!SimpleLog, "a RelatesEach component has a visitEntities hook");
+	static assert(ecrs.registry.hasSerialize!SimpleLog, "a bit-moveable RelatesEach component has serialize hooks");
+	SimpleLog simple, restored;
+	scope(exit) simple.finalize();
+	scope(exit) restored.finalize();
+	assert(fp.dynarray.pushBack(simple.entries, Relation!1([3])), "first relation appended");
+	assert(fp.dynarray.pushBack(simple.entries, Relation!1([7])), "second relation appended");
+	ecrs.registry.EntityId[2] visitedIds;
+	size_t visitedCount = 0;
+	static struct Sink { ecrs.registry.EntityId* ids; size_t* count; }
+	static void collect(ecrs.registry.EntityId id, void* data) @nogc nothrow {
+		auto sink = cast(Sink*) data;
+		sink.ids[(*sink.count)++] = id;
+	}
+	auto sink = Sink(visitedIds.ptr, &visitedCount);
+	SimpleLog.visitEntities(simple, &collect, &sink);
+	assert(visitedCount == 2, "visitEntities saw both entries");
+	assert(visitedIds[0] == 3, "first visited id matches");
+	assert(visitedIds[1] == 7, "second visited id matches");
+	fp.dynarray.DynamicArray!ubyte encoded;
+	scope(exit) fp.dynarray.free(encoded);
+	assert(SimpleLog.serialize(simple, encoded), "SimpleLog serialized");
+	const(ubyte)[] raw = fp.dynarray.slice(encoded);
+	assert(SimpleLog.deserialize(restored, raw), "SimpleLog deserialized");
+	assert(raw.length == 0, "SimpleLog consumed all bytes");
+	assert(SimpleLog.equal(simple, restored), "SimpleLog round-tripped identically");
 }

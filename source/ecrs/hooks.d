@@ -23,6 +23,12 @@ enum EntityId invalidEntity = 0;
 /// Callback that updates every entity id stored inside a type-erased component, replacing each `oldId` with `remap[oldId]`.
 alias RemapFunction = void function(void* element, const(EntityId)[] remap) @nogc nothrow;
 
+/// Callback invoked for each entity id held inside a component during graph traversal.
+alias EntityVisitor = void function(EntityId entity, void* userData) @nogc nothrow;
+
+/// Callback that calls `visitor(entity, userData)` for every entity id stored inside a type-erased component.
+alias VisitFunction = void function(const(void)* element, EntityVisitor visitor, void* userData) @nogc nothrow;
+
 /// Callback that appends a type-erased component's serialized bytes to `out_`.
 /// Returns `false` if allocation fails.
 alias SerializeFunction = bool function(const(void)* element, ref fp.dynarray.DynamicArray!ubyte out_) @nogc nothrow;
@@ -77,6 +83,7 @@ enum RelationTrait : uint {
 struct Hooks {
 	fp.lifecycle.Finalizer finalizer = null; /// Cleans up a component before its slot is destroyed or overwritten.
 	RemapFunction remapFunction = null; /// Updates entity ids inside the component whenever entities are renumbered.
+	VisitFunction visitFunction = null; /// Reports every entity id inside the component during subgraph traversal.
 	SerializeFunction serializeFunction = null; /// Custom serializer used by `ecrs.serialization` instead of raw byte copying.
 	DeserializeFunction deserializeFunction = null; /// Custom deserializer matching `serializeFunction`.
 	RelationShape shape; /// How `ecrs.datalog` reads this component as a relation.
@@ -98,6 +105,24 @@ enum hasRemapEntities(T) = __traits(compiles, {
 	T value = T.init;
 	const(EntityId)[] remap;
 	T.remapEntities(value, remap);
+});
+
+/// Evaluates to `true` if `T` defines `static void visitEntities(ref const T, EntityVisitor, void*)` to enumerate every entity id stored inside it.
+///
+/// Examples:
+/// ---
+/// static struct Link {
+/// 	EntityId target;
+/// 	static void visitEntities(ref const Link self, EntityVisitor visitor, void* userData) @nogc nothrow { visitor(self.target, userData); }
+/// }
+/// static assert(hasVisitEntities!Link);
+/// static assert(!hasVisitEntities!int);
+/// ---
+enum hasVisitEntities(T) = __traits(compiles, {
+	const T value = T.init;
+	EntityVisitor visitor;
+	void* userData;
+	T.visitEntities(value, visitor, userData);
 });
 
 /// Evaluates to `true` if `T` defines both `static bool serialize(const ref T, ref fp.dynarray.DynamicArray!ubyte)` and `static bool deserialize(ref T, ref const(ubyte)[])` for `ecrs.serialization`.
@@ -160,6 +185,7 @@ Hooks hooksFor(T)() {
 	Hooks hooks;
 	hooks.finalizer = fp.lifecycle.finalizerOf!T();
 	static if (hasRemapEntities!T) hooks.remapFunction = &remapThunk!T;
+	static if (hasVisitEntities!T) hooks.visitFunction = &visitThunk!T;
 	hooks.shape = shapeFor!T;
 	hooks.opaque = std.traits.hasIndirections!T;
 	static if (hasSerialize!T) {
@@ -178,6 +204,9 @@ Hooks hooksFor(T)() {
 private void remapThunk(T)(void* component, const(EntityId)[] remap) @trusted { T.remapEntities(*cast(T*) component, remap); }
 
 // wrapper: adapts a call to the function-pointer type a hook slot requires
+private void visitThunk(T)(const(void)* component, EntityVisitor visitor, void* userData) @trusted { T.visitEntities(*cast(const(T)*) component, visitor, userData); }
+
+// wrapper: adapts a call to the function-pointer type a hook slot requires
 private bool serializeThunk(T)(const(void)* component, ref fp.dynarray.DynamicArray!ubyte out_) @trusted { return T.serialize(*cast(const(T)*) component, out_); }
 
 // wrapper: adapts a call to the function-pointer type a hook slot requires
@@ -194,6 +223,9 @@ private bool deserializeThunk(T)(void* component, ref const(ubyte)[] data) @trus
 		EntityId target;
 		static void remapEntities(ref Refers self, const(EntityId)[] remap) @nogc nothrow {
 			if (self.target < remap.length) self.target = remap[self.target];
+		}
+		static void visitEntities(ref const Refers self, EntityVisitor visitor, void* userData) @nogc nothrow {
+			visitor(self.target, userData);
 		}
 	}
 	static struct Encoded {
@@ -219,7 +251,12 @@ private bool deserializeThunk(T)(void* component, ref const(ubyte)[] data) @trus
 	immutable refers = hooksFor!Refers();
 	assert(refers.finalizer is null, "a type without finalize gets no finalizer");
 	assert(refers.remapFunction !is null, "a type with remapEntities gets a remap hook");
+	assert(refers.visitFunction !is null, "a type with visitEntities gets a visit hook");
 	Refers referring = Refers(1);
+	EntityId visited = invalidEntity;
+	static void recordEntity(EntityId entity, void* userData) @nogc nothrow { *cast(EntityId*) userData = entity; }
+	refers.visitFunction(&referring, &recordEntity, &visited);
+	assert(visited == 1, "the visit thunk reported the held entity");
 	immutable EntityId[2] remap = [0, 5];
 	refers.remapFunction(&referring, remap[]);
 	assert(referring.target == 5, "the remap thunk relabelled the held entity");
