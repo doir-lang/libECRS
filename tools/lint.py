@@ -87,7 +87,12 @@ CONFIG = {
 		'hand-written-take-front': [],
 	},
 	# Names STYLE.md's naming and member-function rules accept in this repository, each with the reason in a comment.
-	'allowed_names': [],
+	'allowed_names': [
+		# Schedule system protocol hooks required by `ecrs.query.schedules.Memo!S` (`orderOf`, `compare`, `run`).
+		'orderOf', 'compare', 'run',
+		# Query protocol hook required by `ecrs.query` (`onStale`).
+		'onStale',
+	],
 	# Regular expressions matching dscanner output lines this repository accepts, each with the reason in a comment.
 	'dscanner_ignore': [],
 }

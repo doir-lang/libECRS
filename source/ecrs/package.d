@@ -5,6 +5,7 @@ module ecrs;
 public import ecrs.context;
 public import ecrs.datalog;
 public import ecrs.hooks;
+public import ecrs.query;
 public import ecrs.registry;
 public import ecrs.relation;
 public import ecrs.schedules;

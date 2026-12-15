@@ -1,6 +1,6 @@
 # libECRS
 
-An entity-component-relation-system (ECRS) store and stratified semi-naive Datalog engine for `-betterC` D, built on [libfp](https://github.com/doir-lang/libfp) and [bc-threads](https://github.com/doir-lang/bc-threads).
+An entity-component-relation-system (ECRS) store, stratified semi-naive Datalog engine, and demand-driven incremental query engine for `-betterC` D, built on [libfp](https://github.com/doir-lang/libfp) and [bc-threads](https://github.com/doir-lang/bc-threads).
 
 ## Mental model and constraints
 
@@ -66,6 +66,12 @@ Files are listed in recommended bottom-up reading order: hooks and store foundat
 | [source/ecrs/datalog/index.d](source/ecrs/datalog/index.d) | `ecrs.datalog.index` | Tuple scanning, radix sorting, deduplicated insertion, and lazy column indexes. |
 | [source/ecrs/datalog/solver.d](source/ecrs/datalog/solver.d) | `ecrs.datalog.solver` | Stratified semi-naive evaluation, parallel joins, queries, and the `Evaluation` schedule. |
 | [source/ecrs/datalog/package.d](source/ecrs/datalog/package.d) | `ecrs.datalog` | Public re-export of the Datalog program and solver modules. |
+| [source/ecrs/query/components.d](source/ecrs/query/components.d) | `ecrs.query.components` | Per-entity revision, dependency, provenance, ownership, and system state components for queries. |
+| [source/ecrs/query/types.d](source/ecrs/query/types.d) | `ecrs.query.types` | `QueryEngine`, `ReportHooks`, host-wrapper traits (`isQueryEngine`), `QueryTable`, exclusive sections, and striped entity locks. |
+| [source/ecrs/query/runtime.d](source/ecrs/query/runtime.d) | `ecrs.query.runtime` | Query body runtime: dependency reads, entity/component production, revision boundaries, change log, and compaction/renumbering. |
+| [source/ecrs/query/execution.d](source/ecrs/query/execution.d) | `ecrs.query.execution` | Demand-driven query execution, early cutoff, cycle detection and fallbacks, parallel `demandEach`, and `revalidateStale`. |
+| [source/ecrs/query/schedules.d](source/ecrs/query/schedules.d) | `ecrs.query.schedules` | Query-backed schedules (`demanding`, `whenChangedAt`) and incremental memoized systems (`Memo`, `runSystem`, `System`). |
+| [source/ecrs/query/package.d](source/ecrs/query/package.d) | `ecrs.query` | Public re-export of all `ecrs.query.*` modules. |
 | [source/ecrs/package.d](source/ecrs/package.d) | `ecrs` | Public re-export of all `ecrs.*` modules. |
 
 ### Examples, tests, and tools
