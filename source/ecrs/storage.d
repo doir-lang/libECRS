@@ -307,6 +307,85 @@ template add(T, size_t unique = 0) {
 	}
 }
 
+/// Adds bit-moveable component `(T, unique)` to the contiguous entity run `firstEntity .. firstEntity + values.length`, copying `values[i]` into entity `firstEntity + i` in a single batch growth pass.
+/// Reuses existing holes first, then grows `elements` and `slotOwners` once and copies page-aligned chunks directly.
+/// None of the target entities may already have component `(T, unique)`.
+///
+/// Returns false if allocation fails or `T` cannot be registered, leaving `self` unchanged; entity index lists may have grown with `Storage.absent` entries.
+///
+/// Params:
+///   T = Bit-moveable component type (`fp.lifecycle.isBitMoveable!T`).
+///   unique = Optional uniqueness discriminator.
+///
+/// Examples:
+/// ---
+/// Storage storage = create(int.sizeof);
+/// scope(exit) free(storage);
+/// IndexTable indices;
+/// assert(fp.dynarray.growToSize(indices, 5) !is null);
+/// immutable int[3] values = [10, 20, 30];
+/// assert(addBatch!int(storage, indices, 1, values[]));
+/// assert(liveCount(storage) == 3);
+/// assert(ecrs.storage.get!int(storage, 0) == 10);
+/// assert(ecrs.storage.get!int(storage, 2) == 30);
+/// fp.dynarray.free(indices);
+/// ---
+template addBatch(T, size_t unique = 0) if (fp.lifecycle.isBitMoveable!T) {
+	bool addBatch(ref Storage self, ref IndexTable indexTable, EntityId firstEntity, const(T)[] values) @trusted {
+		assert(self.elementSize == T.sizeof, "adding component batch of wrong type");
+		assert(!self.claimLimit, "batch adding while concurrent claims are open");
+		assert(firstEntity != invalidEntity, "batch adding starting at invalidEntity");
+		assert(firstEntity + values.length <= indexTable.size, "batch adding past entity table");
+		assert(validateInvariants(self), "storage invariants violated before addBatch");
+
+		immutable count = values.length;
+		if (count == 0) return true;
+		immutable id = ecrs.registry.componentId!(T, unique)();
+		if (id == fp.pointer.notFound) return false;
+		foreach (i; 0 .. count) {
+			immutable entity = cast(EntityId)(firstEntity + i);
+			if (!ensureIndexSlot(indexTable[entity], id)) return false;
+			assert(indexTable[entity][id] == Storage.absent, "batch adding component entity already has");
+		}
+
+		immutable reused = count < self.holes.size ? count : self.holes.size;
+		immutable appended = count - reused;
+		immutable baseSlot = slotCount(self);
+		assert(baseSlot + appended < Storage.absent, "storage slots must stay below Storage.absent");
+		if (appended > 0) {
+			if (fp.dynarray.reserveAtLeast(self.slotOwners, baseSlot + appended) is null) return false;
+			if (self.elements.grow(appended) is null) return false;
+			cast(void) self.slotOwners.growToSize(baseSlot + appended); // reserved above
+		}
+
+		foreach (i; 0 .. reused) {
+			immutable slot = *self.holes.back;
+			cast(void) self.holes.removeLast();
+			immutable entity = cast(EntityId)(firstEntity + i);
+			assert(self.slotOwners[slot] == invalidEntity, "batch reused live slot");
+			self.slotOwners.ptr[slot] = entity;
+			indexTable.ptr[entity].ptr[id] = slot;
+			*cast(T*) fp.pagedarray.get(self.elements, slot) = values[i];
+		}
+
+		if (appended > 0) {
+			auto ownersPtr = self.slotOwners.ptr + baseSlot;
+			auto indexRows = indexTable.ptr + firstEntity + reused;
+			foreach (i; 0 .. appended) {
+				immutable slot = cast(uint)(baseSlot + i);
+				ownersPtr[i] = cast(EntityId)(firstEntity + reused + i);
+				indexRows[i].ptr[id] = slot;
+			}
+			copyValuesToPages!T(self.elements, baseSlot, values[reused .. $]);
+		}
+
+		self.live += cast(uint) count;
+		touch(self);
+		assert(validateInvariants(self), "storage invariants violated after addBatch");
+		return true;
+	}
+}
+
 /// Ends entity `entity`'s component `componentId`'s lifetime and releases its slot.
 /// No other component moves: the last slot is popped, and any other becomes a hole.
 ///
@@ -1207,6 +1286,26 @@ private void touch(ref Storage self) @trusted {
 		core.atomic.atomicStore!(core.atomic.MemoryOrder.raw)(bc.platform.asShared(self.touchedQuietly), true);
 }
 
+private void copyValuesToPages(T)(ref fp.pagedarray.PagedArray elements, size_t startSlot, const(T)[] values) @trusted {
+	immutable pageSize = size_t(1) << elements.pageShift;
+	immutable pageMask = pageSize - 1;
+	size_t slot = startSlot;
+	size_t sourceOffset = 0;
+	while (sourceOffset < values.length) {
+		immutable pageIndex = slot >> elements.pageShift;
+		immutable inPage = slot & pageMask;
+		immutable pageRoom = pageSize - inPage;
+		immutable remaining = values.length - sourceOffset;
+		immutable chunk = remaining < pageRoom ? remaining : pageRoom;
+		auto target = (cast(T*) elements.pages.ptr[pageIndex]) + inPage;
+		const sourcePtr = values.ptr + sourceOffset;
+		foreach (i; 0 .. chunk)
+			target[i] = sourcePtr[i];
+		slot += chunk;
+		sourceOffset += chunk;
+	}
+}
+
 private bool ensureIndexSlot(ref IndexList indices, ComponentId componentId) @trusted {
 	immutable oldSize = indices.size;
 	if (oldSize > componentId) return true;
@@ -1548,4 +1647,61 @@ version(unittest) {
 	assert(ownersAre(storage, 3, invalidEntity, 2), "relabel rewrites owners and leaves the hole");
 	assert(get!Link(storage, 0).target == 1, "the remap hook rewrote the first held id");
 	assert(get!Link(storage, 2).target == 3, "the remap hook rewrote the last held id");
+}
+
+@system unittest {
+	// addBatch crosses page boundaries, reuses existing holes, and leaves storage untouched on allocation refusal.
+	static import fp.testing;
+	immutable id = ecrs.registry.componentId!ulong();
+	enum size_t batchSize = 600;
+	auto indices = makeIndices(batchSize + 10);
+	scope(exit) fp.dynarray.free(indices);
+	Storage storage = create(ulong.sizeof);
+	scope(exit) free(storage);
+
+	// Empty batch is a harmless no-op.
+	assert(addBatch!ulong(storage, indices, 1, null), "empty batch succeeds");
+	assert(empty(storage), "empty batch leaves storage empty");
+
+	// Seed 3 slots and knock out a hole in the middle so addBatch exercises both hole reuse and multi-page tail growth.
+	*add!ulong(storage, indices, 1) = 11;
+	*add!ulong(storage, indices, 2) = 22;
+	*add!ulong(storage, indices, 3) = 33;
+	assert(remove(storage, id, indices, 2), "middle slot removed to create a hole");
+
+	ulong[batchSize] values;
+	foreach (i; 0 .. batchSize) values[i] = 1000 + i;
+	assert(addBatch!ulong(storage, indices, 4, values[]), "multi-page batch with hole reuse succeeds");
+	assert(liveCount(storage) == batchSize + 2, "live count reflects prior entries plus full batch");
+	assert(holeCount(storage) == 0, "existing hole was reused first");
+	foreach (i; 0 .. batchSize) {
+		immutable entity = cast(EntityId)(4 + i);
+		immutable slot = indices[entity][id];
+		assert(slot != Storage.absent, "every entity in batch received a slot");
+		assert(owner(storage, slot) == entity, "slot owner matches batch entity");
+		assert(get!ulong(storage, slot) == 1000 + i, "slot value matches batch input");
+	}
+
+	// Allocation refusal during index growth or backing growth leaves storage invariants and live count unchanged.
+	immutable liveBefore = liveCount(storage);
+	ulong[2] refused = [7, 8];
+	auto previous = fp.testing.limitAllocations(0);
+	assert(!addBatch!ulong(storage, indices, cast(EntityId)(4 + batchSize), refused[]), "batch fails cleanly when index growth is refused");
+	fp.testing.restoreAllocator(previous);
+	assert(liveCount(storage) == liveBefore, "refused batch leaves live count unchanged");
+
+	// Pre-ensure index slots so refusal hits backing growth directly.
+	auto tailIndices = makeIndices(2000);
+	scope(exit) fp.dynarray.free(tailIndices);
+	Storage growStorage = create(ulong.sizeof);
+	scope(exit) free(growStorage);
+	foreach (entity; 1 .. 600) assert(ensureIndexSlot(tailIndices[entity], id), "index pre-sized");
+	previous = fp.testing.limitAllocations(0);
+	assert(!addBatch!ulong(growStorage, tailIndices, 1, values[]), "batch fails cleanly when slotOwners reserve is refused");
+	fp.testing.restoreAllocator(previous);
+	assert(empty(growStorage), "refused slotOwners leaves storage empty");
+	previous = fp.testing.limitAllocations(1);
+	assert(!addBatch!ulong(growStorage, tailIndices, 1, values[]), "batch fails cleanly when PagedArray grow is refused");
+	fp.testing.restoreAllocator(previous);
+	assert(empty(growStorage), "refused PagedArray grow leaves storage empty");
 }

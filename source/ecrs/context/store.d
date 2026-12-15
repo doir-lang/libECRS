@@ -738,6 +738,49 @@ template addComponent(T, size_t unique = 0) {
 	}
 }
 
+/// Adds bit-moveable component `(T, unique)` to the contiguous live entity run `firstEntity .. firstEntity + values.length`, writing `values[i]` to entity `firstEntity + i` in a single batch growth pass.
+/// None of those entities may already have component `(T, unique)`.
+/// Inside a transaction, rolling back removes all added components from the run.
+///
+/// Returns false if allocation fails or `T` cannot be registered, leaving the component storage unchanged.
+///
+/// Params:
+///   T = Bit-moveable component type (`fp.lifecycle.isBitMoveable!T`).
+///   unique = Optional uniqueness discriminator.
+///
+/// Examples:
+/// ---
+/// Context context = create();
+/// scope(exit) free(context);
+/// immutable first = addEntities(context, 3);
+/// immutable int[3] values = [4, 5, 6];
+/// assert(addComponents!int(context, first, values[]));
+/// assert(getComponent!int(context, first) == 4);
+/// assert(getComponent!int(context, first + 2) == 6);
+/// ---
+template addComponents(T, size_t unique = 0) if (fp.lifecycle.isBitMoveable!T) {
+	bool addComponents(ref Context self, EntityId firstEntity, const(T)[] values) @trusted {
+		assert(structureFree(self), structuralChange);
+		assert(!self.concurrent, concurrentStructure);
+		assert(firstEntity != invalidEntity, "batch adding components starting at invalidEntity");
+		assert(firstEntity + values.length <= self.indexTable.size, "batch adding components past entity table");
+
+		if (values.length == 0) return true;
+		immutable id = ecrs.registry.componentId!(T, unique)();
+		if (id == fp.pointer.notFound) return false;
+		if (self.writeObserver !is null) {
+			foreach (i; 0 .. values.length)
+				self.writeObserver(self.writeObserverData, cast(EntityId)(firstEntity + i), id);
+		}
+		auto storage = .getStorage!(T, unique)(self);
+		if (storage is null) return false;
+		if (self.transaction && !journalStorage(self, *storage, id)) return false;
+		immutable added = ecrs.storage.addBatch!(T, unique)(*storage, self.indexTable, firstEntity, values);
+		assert(!added || .hasComponent!(T, unique)(self, firstEntity), "batch added first component missing");
+		return added;
+	}
+}
+
 /// Removes component `componentId` from entity `entity` (which must have it) and finalizes it.
 /// Inside a transaction, finalization and slot release are deferred until `commitTransaction` so `rollbackTransaction` can restore it.
 ///
@@ -1774,4 +1817,41 @@ private bool reserveInvalidEntity(ref Context self) @trusted {
 	assert(getStorage(context, singleton) !is null, "the singleton's storage remains");
 	assert(findSingleton!long(context) is null, "no singleton is found after removal");
 	assert(findSingletonForWriting!long(context) is null, "no singleton is found for writing after removal");
+}
+
+@system unittest {
+	// addComponents populates a contiguous entity run in one pass, notifies writeObserver, and rolls back cleanly inside a transaction.
+	static import ecrs.context.transaction;
+	Context context = create();
+	scope(exit) free(context);
+
+	immutable first = addEntities(context, 4);
+	assert(first != invalidEntity, "entities added");
+	assert(addComponents!int(context, first, null), "empty batch succeeds");
+
+	struct Counter { size_t writes; }
+	static void countWrite(void* data, EntityId, ComponentId) @nogc nothrow {
+		++(cast(Counter*) data).writes;
+	}
+	Counter counter;
+	counter.writes = 0;
+	context.writeObserver = &countWrite;
+	context.writeObserverData = &counter;
+
+	immutable int[4] values = [10, 20, 30, 40];
+	assert(addComponents!int(context, first, values[]), "batch addComponents succeeds");
+	assert(counter.writes == 4, "writeObserver notified once per entity in batch");
+	foreach (i; 0 .. 4)
+		assert(getComponent!int(context, cast(EntityId)(first + i)) == values[i], "each entity received its batch value");
+	context.writeObserver = null;
+
+	// Transaction rollback undoes the whole batch.
+	immutable secondRun = addEntities(context, 3);
+	ecrs.context.transaction.beginTransaction(context);
+	immutable short[3] shorts = [1, 2, 3];
+	assert(addComponents!short(context, secondRun, shorts[]), "transactional batch succeeds");
+	assert(getComponent!short(context, secondRun + 2) == 3, "transactional batch value visible before rollback");
+	ecrs.context.transaction.rollbackTransaction(context);
+	foreach (i; 0 .. 3)
+		assert(!hasComponent!short(context, cast(EntityId)(secondRun + i)), "rollback removed all batch components");
 }
