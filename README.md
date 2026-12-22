@@ -14,6 +14,8 @@ An implementation is correct when every operation gives what this specification 
 | --- | --- |
 | `00_Store` | Entities, components, schemas and stores; the operations on them; bringing one store into another. |
 | `01_Changes` | What a piece of work did to a store, as plain data, so that work can run side by side and be applied afterwards. |
+| `02_Bytes` | Numbers, flags, text and lists as bytes, for any binary format. |
+| `03_File` | The file layout of a store, its writer and its checking reader. |
 
 The proofs are in `Proofs/`:
 
@@ -23,6 +25,7 @@ The proofs are in `Proofs/`:
 | `[EC-Preserve]` | Every operation keeps a store well formed. |
 | `[EC-Append-Get]` | Bringing a store into another gives a well-formed store and loses nothing of either. |
 | `[EC-AnyOrder]` | Work that made no entities and wrote to different places can be applied in any order. |
+| `[EC-RoundTrip]` | Every well-formed store reads back from its file equal. |
 
 The state of a store, and changes as values, follow [Core ECS](https://doi.org/10.1145/3763050).
 Queries and systems are left to the programs that use a store.
