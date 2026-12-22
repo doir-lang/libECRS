@@ -142,6 +142,8 @@ ecrs.registry.EntityId currentQuery(ref QueryEngine engine) {
 /// assert(*ecrs.query.query!ReadRev(engine, ReadRev.Key([target])) == 2);
 /// ---
 bool read(ref QueryEngine engine, ecrs.registry.EntityId entity) {
+	if (!engine.trackDependencies && core.atomic.atomicLoad(bc.platform.asShared(engine.provisionalCount)) == 0)
+		return true;
 	if (runsNoQuery(engine)) return true;
 	auto stack = local.stack;
 	immutable count = fp.dynarray.size(stack);
@@ -166,6 +168,7 @@ bool read(ref QueryEngine engine, ecrs.registry.EntityId entity) {
 		if (headFrame < count - 1 && headFrame < top.head) top.head = headFrame;
 		break;
 	}
+	if (!engine.trackDependencies) return true;
 	auto dependencies = &ecrs.context.getForWriting!(ecrs.query.components.Reads)(*engine.store, top.query);
 	auto recorded = fp.dynarray.slice(dependencies.related);
 	foreach (prior; recorded[recorded.length > recentReads ? recorded.length - recentReads : 0 .. $])
@@ -206,6 +209,7 @@ bool read(ref QueryEngine engine, ecrs.registry.EntityId entity) {
 /// ---
 void markReadersStale(ref QueryEngine engine, ecrs.registry.EntityId entity) {
 	assert(entity != ecrs.registry.invalidEntity, "cannot mark readers of invalidEntity stale");
+	if (!engine.trackDependencies) return;
 	auto lock = &bc.spinlock.striped.stripeFor(engine.entityLocks, entity);
 	bc.spinlock.lockForReading(*lock);
 	scope(exit) bc.spinlock.unlockForReading(*lock);
@@ -285,6 +289,7 @@ bool recordOutput(ref QueryEngine engine, ecrs.query.components.Output item, Out
 	assert(item.entity != ecrs.registry.invalidEntity, "output must target a valid entity");
 	assert(item.strip !is null, "output requires a strip callback");
 	assert(item.hash !is null, "output requires a hash callback");
+	if (!engine.trackDependencies) return true;
 	auto outputs = &ecrs.context.getForWriting!(ecrs.query.components.Outputs)(*engine.store, queryEntity);
 	if (uniqueness == OutputUniqueness.shared_) {
 		foreach (existing; fp.dynarray.slice(outputs.items))

@@ -117,32 +117,7 @@ ComponentId componentId(T, size_t unique = 0)() @trusted {
 	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(cachedAttachment) == currentAttachment
 		&& core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(cachedEpoch) == core.atomic.atomicLoad!(core.atomic.MemoryOrder.acq)(state.epoch))
 		return core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(id);
-
-	auto tables = state.registry.write;
-	immutable current = core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(state.epoch);
-	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(cachedAttachment) != currentAttachment
-		|| core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(cachedEpoch) != current) {
-		immutable name = componentName!(T, unique);
-		ComponentId registered = fp.pointer.notFound;
-		if (!tables.value.byName.isNull) {
-			const existing = fp.hashtable.find(ByName(tables.value.records.slice), tables.value.byName, name);
-			if (existing !is null) {
-				assert(tables.value.records[*existing].size == T.sizeof, "component name already registered with different size");
-				registered = *existing;
-			}
-		}
-		if (registered == fp.pointer.notFound)
-			registered = registerTypeLocked(tables.value, name, freshId(), T.sizeof, hooksFor!T());
-		if (registered == fp.pointer.notFound) return fp.pointer.notFound;
-		assert(registered < tables.value.records.size, "registered id has no record");
-		core.atomic.atomicStore!(core.atomic.MemoryOrder.raw)(id, registered);
-		core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(cachedEpoch, current);
-		core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(cachedAttachment, currentAttachment);
-	}
-	immutable result = core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(id);
-
-	assert(result < tables.value.records.size, "cached id past records");
-	return result;
+	return registerComponentId!(T, unique)(state, currentAttachment, id, cachedEpoch, cachedAttachment);
 }
 
 /// Eagerly registers each component type in `Ts` (useful before deserializing a context).
@@ -386,6 +361,41 @@ void free() @trusted {
 
 
 // --- helpers -----------------------------------------------------------------
+
+private ComponentId registerComponentId(T, size_t unique)(
+	RegistryState* state,
+	size_t currentAttachment,
+	ref shared ComponentId id,
+	ref shared size_t cachedEpoch,
+	ref shared size_t cachedAttachment,
+) @trusted {
+	pragma(inline, false);
+	auto tables = state.registry.write;
+	immutable current = core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(state.epoch);
+	if (core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(cachedAttachment) != currentAttachment
+		|| core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(cachedEpoch) != current) {
+		immutable name = componentName!(T, unique);
+		ComponentId registered = fp.pointer.notFound;
+		if (!tables.value.byName.isNull) {
+			const existing = fp.hashtable.find(ByName(tables.value.records.slice), tables.value.byName, name);
+			if (existing !is null) {
+				assert(tables.value.records[*existing].size == T.sizeof, "component name already registered with different size");
+				registered = *existing;
+			}
+		}
+		if (registered == fp.pointer.notFound)
+			registered = registerTypeLocked(tables.value, name, freshId(), T.sizeof, hooksFor!T());
+		if (registered == fp.pointer.notFound) return fp.pointer.notFound;
+		assert(registered < tables.value.records.size, "registered id has no record");
+		core.atomic.atomicStore!(core.atomic.MemoryOrder.raw)(id, registered);
+		core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(cachedEpoch, current);
+		core.atomic.atomicStore!(core.atomic.MemoryOrder.rel)(cachedAttachment, currentAttachment);
+	}
+	immutable result = core.atomic.atomicLoad!(core.atomic.MemoryOrder.raw)(id);
+
+	assert(result < tables.value.records.size, "cached id past records");
+	return result;
+}
 
 // What the registry holds for one component id; a null `name` means the id was never registered.
 private struct Registered {

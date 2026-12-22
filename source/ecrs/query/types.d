@@ -185,11 +185,14 @@ struct QueryEngine {
 	bc.threadpool.ThreadPool* workers = null;
 	/// Set while reverse dependency edges (`ReadBy`) are deferred or incomplete; cleared by `buildDependents`.
 	bool edgesMissing = false;
+	/// Records query `Reads`, `Outputs`, output hashes, and `ReadBy` edges when true; set false for single-revision batch runs with no edits or `beginRevision`.
+	bool trackDependencies = true;
 	/// Optional host report-replay hooks (null disables report storage and replay).
 	const(ReportHooks)* reportHooks = null;
 	alias context = store; /// Store alias recognized by `ecrs.schedules` so schedules run directly over `QueryEngine`.
 	package(ecrs.query) bc.monitor.Monitor!(fp.dynarray.DynamicArray!(ecrs.registry.EntityId)) staleQueue; /// Stale query entities awaiting `revalidateStale`.
 	package(ecrs.query) size_t staleQueued; /// Atomic queue length checked lock-free before settling.
+	package(ecrs.query) size_t provisionalCount; /// Atomic count of active `ProvisionalOn` markers checked before skipping cycle propagation in batch mode.
 	package(ecrs.query) bc.monitor.Monitor!ChangeLog changes; /// Change log appended by `markChanged`.
 	package(ecrs.query) bool settling = false; /// True while `revalidateStale` runs and withholds reports.
 	package(ecrs.query) size_t engineSerial; /// Unique serial distinguishing this engine from freed engines at the same address.

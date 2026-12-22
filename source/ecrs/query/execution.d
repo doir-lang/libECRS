@@ -616,7 +616,7 @@ private bool runBuildShares(ref QueryEngine engine, const(ecrs.registry.EntityId
 }
 
 private void recordEdges(ref QueryEngine engine, ecrs.registry.EntityId queryEntity, ecrs.registry.EntityId[] before) @trusted {
-	if (core.atomic.atomicLoad(bc.platform.asShared(engine.edgesMissing))) return;
+	if (!engine.trackDependencies || core.atomic.atomicLoad(bc.platform.asShared(engine.edgesMissing))) return;
 	auto currentReads = fp.dynarray.slice(ecrs.context.getComponent!(ecrs.query.components.Reads)(*engine.store, queryEntity).related);
 	enum EdgeDelta : ubyte { drop, add }
 	bool ok = true;
@@ -961,8 +961,9 @@ private void markVerified(ref QueryEngine engine, ecrs.registry.EntityId queryEn
 private void clearProvisional(ref QueryEngine engine, ecrs.registry.EntityId produced) {
 	if (!ecrs.context.hasComponent!(ecrs.query.components.ProvisionalOn)(*engine.store, produced)) return;
 	beginExclusive(engine);
-	cast(void) ecrs.context.removeComponent!(ecrs.query.components.ProvisionalOn)(*engine.store, produced);
+	immutable removed = ecrs.context.removeComponent!(ecrs.query.components.ProvisionalOn)(*engine.store, produced);
 	endExclusive(engine);
+	if (removed) core.atomic.atomicOp!"-="(bc.platform.asShared(engine.provisionalCount), 1);
 	assert(!ecrs.context.hasComponent!(ecrs.query.components.ProvisionalOn)(*engine.store, produced), "ProvisionalOn component removed");
 }
 
@@ -989,9 +990,11 @@ private bool markCycle(ref QueryEngine engine, ecrs.registry.EntityId queryEntit
 	if (self.head < index) {
 		auto head = &local.stack[self.head];
 		beginExclusive(engine);
+		immutable hadProvisional = ecrs.context.hasComponent!(ecrs.query.components.ProvisionalOn)(*engine.store, queryEntity);
 		auto mark = ecrs.context.ensureComponent!(ecrs.query.components.ProvisionalOn)(*engine.store, queryEntity);
 		endExclusive(engine);
 		if (mark is null) return false;
+		if (!hadProvisional) core.atomic.atomicOp!"+="(bc.platform.asShared(engine.provisionalCount), 1);
 		mark.head = head.query;
 		if (!fp.dynarray.pushBack(head.provisional, queryEntity)) {
 			clearProvisional(engine, queryEntity);
@@ -1010,6 +1013,11 @@ private bool markCycle(ref QueryEngine engine, ecrs.registry.EntityId queryEntit
 private void storeValue(Q)(ref QueryEngine engine, ecrs.registry.EntityId queryEntity, ref Q.Value value, bool fresh) {
 	auto store = engine.store;
 	auto stored = &ecrs.context.getForWriting!(ecrs.query.components.QueryValue!Q)(*store, queryEntity);
+	if (!engine.trackDependencies) {
+		fp.lifecycle.moveInto(stored.value, value);
+		core.atomic.atomicStore(bc.platform.asShared(ecrs.context.getForWriting!(ecrs.query.components.ChangedAt)(*store, queryEntity).revision), engine.revision);
+		return;
+	}
 	immutable hash = hashProduced(engine, queryEntity);
 	auto outputs = &ecrs.context.getForWriting!(ecrs.query.components.Outputs)(*store, queryEntity);
 	bool changed = fresh || outputs.hash != hash;
@@ -1305,4 +1313,28 @@ private enum size_t sharesPerWorker = 8;
 	evict!Triple(engine, 7);
 	assert(!upToDate!Triple(engine, 7), "evicted query is no longer up to date");
 	assert(*query!Triple(engine, 7) == 21, "query recomputes cleanly after eviction");
+
+	// Batch mode (`trackDependencies = false`) memoizes and detects cycles without recording Reads or Outputs.
+	auto batchStore = ecrs.context.create();
+	scope(exit) ecrs.context.free(batchStore);
+	auto batch = ecrs.query.types.create(batchStore);
+	scope(exit) ecrs.query.types.free(batch);
+	batch.edgesMissing = true;
+	batch.trackDependencies = false;
+	struct BatchRead {
+		alias Key = int;
+		alias Value = int;
+		static int compute(ref QueryEngine eng, int key) @nogc nothrow {
+			immutable entity = ecrs.context.addEntity(*eng.store);
+			cast(void) read(eng, entity);
+			if (key == 0) return 10;
+			const inner = query!BatchRead(eng, key - 1);
+			return inner is null ? 0 : *inner + 1;
+		}
+	}
+	assert(*query!BatchRead(batch, 3) == 13, "batch mode evaluates and memoizes nested queries");
+	assert(*query!BatchRead(batch, 3) == 13, "batch mode serves memoized result");
+	immutable q3 = find!BatchRead(batch, 3);
+	assert(q3 != ecrs.registry.invalidEntity, "batch query entity exists");
+	assert(fp.dynarray.size(ecrs.context.getComponent!(ecrs.query.components.Reads)(batchStore, q3).related) == 0, "batch mode skips Reads recording");
 }
