@@ -1524,13 +1524,24 @@ private bool freelistContains(const fp.dynarray.DynamicArray!EntityId freelist, 
 	return false;
 }
 
+// Whether `index` is a freed id.
+// A freed entity holds no component, so only an entity without any needs the freelist scan, keeping iteration linear.
+private bool isFreed(ref const Context self, size_t index) @trusted {
+	assert(index < self.indexTable.size, "freed test past the entity table");
+
+	const indices = self.indexTable[index];
+	foreach (componentId; 0 .. indices.size)
+		if (indices[componentId] != ecrs.storage.Storage.absent) return false;
+	return freelistContains(self.freelist, index);
+}
+
 private void skipFreed(ref EntityRange range) @trusted {
 	assert(range.context !is null, "entity range over no context");
 
-	while (!range.empty && freelistContains(range.context.freelist, range.index))
+	while (!range.empty && isFreed(*range.context, range.index))
 		++range.index;
 
-	assert(range.empty || !freelistContains(range.context.freelist, range.index), "entity range stopped on freed entity");
+	assert(range.empty || !isFreed(*range.context, range.index), "entity range stopped on freed entity");
 }
 
 private bool reserveInvalidEntity(ref Context self) @trusted {
@@ -1545,6 +1556,8 @@ private bool reserveInvalidEntity(ref Context self) @trusted {
 
 @system unittest {
 	// Entities: creation, the reserved entity 0, freelist reuse and iteration.
+	static import ecrs.context.transaction;
+
 	auto context = create();
 	scope(exit) free(context);
 	assert(entityCount(context) == 1, "a new context holds only the reserved entity 0");
@@ -1565,13 +1578,23 @@ private bool reserveInvalidEntity(ref Context self) @trusted {
 	assert(entityCount(context) == 2, "entityCount agrees with iteration");
 	assert(addEntity(context) == first, "the freelist hands back the removed id");
 
+	// A transaction leaves a removed entity its index list, every entry absent, and iteration still skips it.
+	struct Mark { int value; }
+	assert(addComponent!Mark(context, second) !is null, "component was added");
+	ecrs.context.transaction.beginTransaction(context);
+	assert(removeEntity(context, second), "entity was removed inside a transaction");
+	foreach (entity; entities(context)) assert(entity != second, "iteration skips an entity removed in a transaction");
+	ecrs.context.transaction.rollbackTransaction(context);
+	count = 0;
+	foreach (entity; entities(context)) ++count;
+	assert(count == 3, "iteration visits the entity a rollback brought back");
+
 	// A context whose creation could not allocate reserves entity 0 on first use.
 	Context empty;
 	scope(exit) free(empty);
 	assert(entityCount(empty) == 0, "a context that never allocated holds no entities");
 	assert(addEntity(empty) == 1, "the first addEntity reserves entity 0 and returns 1");
 	assert(entityCount(empty) == 2, "entity 0 and the new entity are live");
-	cast(void) second;
 }
 
 @system unittest {
